@@ -339,6 +339,17 @@ pub const RING_SEGMENT_TRBS: usize = 256;
 /// Total size of a ring segment in bytes
 pub const RING_SEGMENT_SIZE: usize = RING_SEGMENT_TRBS * Trb::SIZE;
 
+/// Alignment for ring segment allocations.
+///
+/// xHCI spec section 6 (intro): "no structure <= 64 KB may span a 64 KB
+/// boundary". Ring segments are 4 KB DMA structures the controller walks
+/// repeatedly, so a segment that straddles a 64 KB boundary can fault or
+/// corrupt on strict controllers. Aligning a segment to its own size (4096 —
+/// a power of two that divides 64 KB) guarantees it never straddles one,
+/// regardless of where the allocator places it. (RING_SEGMENT_SIZE must stay
+/// a power of two for this to be a valid alignment.)
+pub const RING_SEGMENT_ALIGN: usize = RING_SEGMENT_SIZE;
+
 // ---------------------------------------------------------------------------
 // Command Ring
 // ---------------------------------------------------------------------------
@@ -364,7 +375,7 @@ impl CommandRing {
     /// The returned physical address must be identity-mapped or the caller must
     /// ensure the xHCI controller can DMA to it.
     pub unsafe fn new() -> Self {
-        let layout = Layout::from_size_align(RING_SEGMENT_SIZE, 64)
+        let layout = Layout::from_size_align(RING_SEGMENT_SIZE, RING_SEGMENT_ALIGN)
             .expect("xhci: command ring layout");
         let ptr = alloc_zeroed(layout);
         assert!(!ptr.is_null(), "xhci: command ring allocation failed");
@@ -509,7 +520,7 @@ impl EventRing {
     /// Memory must be identity-mapped for DMA.
     pub unsafe fn new() -> Self {
         // Allocate the event ring segment
-        let ring_layout = Layout::from_size_align(RING_SEGMENT_SIZE, 64)
+        let ring_layout = Layout::from_size_align(RING_SEGMENT_SIZE, RING_SEGMENT_ALIGN)
             .expect("xhci: event ring layout");
         let ring_ptr = alloc_zeroed(ring_layout);
         assert!(!ring_ptr.is_null(), "xhci: event ring allocation failed");
@@ -637,7 +648,7 @@ impl TransferRing {
     /// # Safety
     /// Memory must be identity-mapped for DMA.
     pub unsafe fn new() -> Self {
-        let layout = Layout::from_size_align(RING_SEGMENT_SIZE, 64)
+        let layout = Layout::from_size_align(RING_SEGMENT_SIZE, RING_SEGMENT_ALIGN)
             .expect("xhci: transfer ring layout");
         let ptr = alloc_zeroed(layout);
         assert!(!ptr.is_null(), "xhci: transfer ring allocation failed");
@@ -771,5 +782,68 @@ impl TransferRing {
             self.enqueue_idx = 0;
             self.cycle = !self.cycle;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xHCI spec section 6: no structure <= 64 KB may span a 64 KB boundary.
+    /// Ring segments are aligned to their own size (a power of two that
+    /// divides 64 KB), which guarantees the property for any placement.
+    #[test]
+    fn ring_segment_never_spans_64k_boundary() {
+        assert!(RING_SEGMENT_ALIGN.is_power_of_two());
+        assert_eq!(65536 % RING_SEGMENT_ALIGN, 0);
+        assert_eq!(RING_SEGMENT_SIZE, RING_SEGMENT_ALIGN);
+
+        for base in [0x0u64, 0x1000, 0x8000, 0xFFFF_0000, 0xC000_1000] {
+            assert!(base % 65536 + RING_SEGMENT_SIZE as u64 <= 65536);
+        }
+    }
+
+    #[test]
+    fn trb_field_extraction() {
+        let mut trb = Trb::zeroed();
+        trb.control = (TRB_TYPE_TRANSFER_EVENT << TRB_TYPE_SHIFT) | TRB_CYCLE_BIT;
+        assert_eq!(trb.trb_type(), TRB_TYPE_TRANSFER_EVENT);
+        assert!(trb.cycle_bit());
+        assert!(!Trb::zeroed().cycle_bit());
+
+        // Completion code lives in DW2 bits 31:24.
+        trb.status = (0x01 << TRB_COMPLETION_CODE_SHIFT) | 0x1234;
+        assert_eq!(trb.completion_code(), 0x01); // success
+        assert_eq!(trb.transfer_length(), 0x1234);
+
+        // Slot/EP IDs live in DW3.
+        trb.control |= (3 << TRB_SLOT_ID_SHIFT) | (2 << TRB_ENDPOINT_ID_SHIFT);
+        assert_eq!(trb.slot_id(), 3);
+        assert_eq!(trb.endpoint_id(), 2);
+    }
+
+    #[test]
+    fn trb_64bit_parameter_round_trip() {
+        let mut trb = Trb::zeroed();
+        trb.set_parameter(0xDEAD_BEEF_CAFE_0001);
+        assert_eq!(trb.parameter(), 0xDEAD_BEEF_CAFE_0001);
+    }
+
+    #[test]
+    fn command_trb_builders_set_type_and_slot() {
+        let trb = Trb::address_device(0x1000_0000, 2, true, true);
+        assert_eq!(trb.trb_type(), TRB_TYPE_ADDRESS_DEVICE);
+        assert_eq!(trb.slot_id(), 2);
+        assert!(trb.cycle_bit());
+        assert!(trb.control & TRB_BSR != 0);
+
+        let trb = Trb::configure_endpoint(0x1000_1000, 2, false);
+        assert_eq!(trb.trb_type(), TRB_TYPE_CONFIGURE_ENDPOINT);
+        assert!(!trb.cycle_bit());
+        assert_eq!(trb.parameter(), 0x1000_1000);
     }
 }

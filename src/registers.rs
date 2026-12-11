@@ -180,6 +180,38 @@ pub const PORTSC_WPR: u32 = 1 << 31;
 pub const PORTSC_CHANGE_BITS: u32 =
     PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 
+/// Reserved bits in PORTSC that software must write as 0 (RsvdZ): bit 2 (TM,
+/// reserved in xHCI 1.2) and bits 29:28.
+pub const PORTSC_RSVDZ_MASK: u32 = (1 << 2) | (0x3 << 28);
+
+/// Bits in PORTSC with dangerous write side effects that must be cleared
+/// (written as 0) in a "neutral" read-modify-write, per xHCI spec 5.4.8
+/// (Table 5-27):
+/// - `PED` (RW1C): writing 1 *disables* the port.
+/// - `PR` (RW1S): writing 1 starts a port reset.
+/// - `WPR` (RW1S): writing 1 starts a warm reset (SuperSpeed only).
+/// - `LWS`: writing with LWS = 1 turns the PLS field into an active
+///   link-state write.
+/// - all RW1C change bits (17:23).
+/// - the RsvdZ bits (2 and 29:28).
+///
+/// A naive read-modify-write that preserves an already-set `PED` bit silently
+/// disables the port; this mask is the complement of the safe preserve set.
+pub const PORTSC_UNSAFE_MASK: u32 =
+    PORTSC_PED | PORTSC_PR | PORTSC_WPR | PORTSC_LWS | PORTSC_CHANGE_BITS | PORTSC_RSVDZ_MASK;
+
+/// Convert a freshly-read PORTSC value into a safe "neutral" write value.
+///
+/// Preserves the read-only and read/write state bits (CCS, OCA, PLS, PP,
+/// Port Speed, PIC, CAS, WCE/WDE/WOE, DR) and clears every bit with a
+/// dangerous write side effect (see [`PORTSC_UNSAFE_MASK`]). OR in only the
+/// single bit you intend to change — e.g. [`PORTSC_PR`] to start a reset or
+/// [`PORTSC_PRC`] to acknowledge a reset change — never a whole read-back.
+#[inline]
+pub fn xhci_portsc_neutral(portsc: u32) -> u32 {
+    portsc & !PORTSC_UNSAFE_MASK
+}
+
 // ---------------------------------------------------------------------------
 // Port Speed values (from PORTSC bits 13:10)
 // ---------------------------------------------------------------------------
@@ -699,5 +731,51 @@ impl DoorbellRegs {
     /// `slot` is 1-indexed device slot, `dci` is device context index (1 = EP0, 2 = EP1 OUT, 3 = EP1 IN, ...).
     pub fn ring_endpoint(&self, slot: u8, dci: u8) {
         self.ring(slot, dci, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A naive read-modify-write of a real PORTSC read-back that happens to
+    /// have unsafe bits set would disable the port (PED=1), silently clear
+    /// WPR, and write reserved-zero bits as 1. xhci_portsc_neutral must strip
+    /// every bit that is RW1C, RW1S, or reserved-zero.
+    #[test]
+    fn portsc_neutral_clears_all_unsafe_bits() {
+        let neutral = xhci_portsc_neutral(0xFFFF_FFFF);
+        assert_eq!(neutral & PORTSC_UNSAFE_MASK, 0);
+        assert_eq!(neutral & PORTSC_RSVDZ_MASK, 0);
+    }
+
+    #[test]
+    fn portsc_neutral_preserves_ro_and_rw_state() {
+        // Read-only and RW (not write-1-to-clear) state bits:
+        // CCS(0), OCA(3), PLS(8:5), PP(9), Port Speed(13:10), DR(30).
+        let state = PORTSC_CCS
+            | PORTSC_OCA
+            | (0x3 << PORTSC_PLS_SHIFT)
+            | PORTSC_PP
+            | (0x3 << PORTSC_SPEED_SHIFT)
+            | PORTSC_DR;
+        assert_eq!(xhci_portsc_neutral(state), state);
+    }
+
+    #[test]
+    fn portsc_neutral_clears_change_bits_lws_and_control_bits() {
+        let raw = PORTSC_PED | PORTSC_PR | PORTSC_WPR | PORTSC_LWS | PORTSC_CHANGE_BITS;
+        assert_eq!(xhci_portsc_neutral(raw), 0);
+    }
+
+    #[test]
+    fn portsc_neutral_is_idempotent() {
+        let once = xhci_portsc_neutral(0xDEAD_BEEF);
+        assert_eq!(xhci_portsc_neutral(once), once);
+        assert_eq!(once & PORTSC_UNSAFE_MASK, 0);
     }
 }

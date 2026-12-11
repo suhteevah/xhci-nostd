@@ -288,9 +288,12 @@ impl XhciController {
     fn reset_port(&mut self, port: u8) {
         log::debug!("xhci: resetting port {}...", port);
 
+        // Start the reset: build a neutral write (clears PED/PR/WPR/LWS, all
+        // RW1C change bits and the RsvdZ bits) and OR in only PR. Writing the
+        // read-back value verbatim would replay a set PED bit — PED is RW1C,
+        // so writing 1 disables the port — and could replay PR/WPR.
         let portsc = self.op.portsc(port);
-        // Preserve power, set reset, clear status change bits
-        let val = (portsc & !(PORTSC_CHANGE_BITS | PORTSC_PED)) | PORTSC_PR;
+        let val = xhci_portsc_neutral(portsc) | PORTSC_PR;
         self.op.set_portsc(port, val);
 
         // Wait for reset to complete (PRC set)
@@ -298,11 +301,11 @@ impl XhciController {
         loop {
             let portsc = self.op.portsc(port);
             if portsc & PORTSC_PRC != 0 {
-                // Clear PRC
-                self.op.set_portsc(
-                    port,
-                    (portsc & !PORTSC_CHANGE_BITS) | PORTSC_PRC,
-                );
+                // Acknowledge PRC with a neutral write + PRC (RW1C). A plain
+                // read-modify-write here would write back the now-set PED bit
+                // and silently disable the freshly-enabled port.
+                let val = xhci_portsc_neutral(portsc) | PORTSC_PRC;
+                self.op.set_portsc(port, val);
                 break;
             }
             timeout -= 1;
@@ -322,6 +325,42 @@ impl XhciController {
     }
 
     // -----------------------------------------------------------------------
+    // Event ring helpers
+    // -----------------------------------------------------------------------
+
+    /// Advance the host controller's view of the event ring dequeue pointer
+    /// (ERDP) after software has consumed events.
+    ///
+    /// Per xHCI spec 4.9.4 / 5.5.2.3.3:
+    /// - A software write to ERDP shall always advance the dequeue pointer, so
+    ///   a write that would not advance it is skipped (unless `clear_ehb`).
+    /// - `EHB` (bit 3) is RW1C. The xHC sets EHB = 1 whenever it sets IP, and
+    ///   IP shall not be set again while EHB = 1, so a drain in progress cannot
+    ///   be re-interrupted by its own interrupter. Intermediate writes during a
+    ///   drain pass `clear_ehb = false` and write bit 3 = 0 to *preserve* EHB;
+    ///   only the final write after the ring is empty passes `clear_ehb = true`
+    ///   to clear EHB and re-arm the interrupter. Writing 1 to bit 3 mid-drain
+    ///   would clear it and can cause an interrupt storm.
+    /// - `DESI` (bits 2:0) selects the ERST segment and is preserved.
+    fn update_erdp(&mut self, clear_ehb: bool) {
+        const ERDP_PTR_MASK: u64 = !0xF; // bits 63:4
+        let deq = self.evt_ring.dequeue_phys();
+        let cur = self.rt.erdp(0);
+
+        // Spec 4.9.4: a write must advance the pointer. Skip a no-op pointer
+        // write unless we also need to clear EHB.
+        if (cur & ERDP_PTR_MASK) == (deq & ERDP_PTR_MASK) && !clear_ehb {
+            return;
+        }
+
+        let mut val = (cur & 0x7) | (deq & ERDP_PTR_MASK); // preserve DESI
+        if clear_ehb {
+            val |= 1 << 3; // EHB is RW1C: writing 1 clears it
+        }
+        self.rt.set_erdp(0, val);
+    }
+
+    // -----------------------------------------------------------------------
     // Command ring helpers
     // -----------------------------------------------------------------------
 
@@ -334,8 +373,8 @@ impl XhciController {
         // Poll event ring for completion
         for _ in 0..MAX_EVENT_POLL_RETRIES {
             if let Some(evt) = self.evt_ring.dequeue() {
-                // Update ERDP
-                self.rt.set_erdp(0, self.evt_ring.dequeue_phys() | (1 << 3));
+                // Advance the HC dequeue pointer, keeping EHB set (mid-drain)
+                self.update_erdp(false);
 
                 let evt_type = evt.trb_type();
 
@@ -702,6 +741,17 @@ impl XhciController {
         // Add flags start with Slot Context (bit 0)
         let mut add_flags: u32 = 1; // Bit 0 = Slot Context
 
+        // Device speed/port (needed for the endpoint Interval conversion and
+        // the Slot Context below).
+        let speed = self.devices[slot_id as usize]
+            .as_ref()
+            .map(|d| d.speed)
+            .unwrap_or(UsbSpeed::Unknown);
+        let port = self.devices[slot_id as usize]
+            .as_ref()
+            .map(|d| d.port)
+            .unwrap_or(0);
+
         for (_iface_num, ep_desc) in &config.endpoints {
             let dci = ep_desc.dci();
             if dci > max_dci {
@@ -715,22 +765,24 @@ impl XhciController {
 
             // Build endpoint context
             let mut ep_ctx = EndpointContext::new(ctx_size);
+            let interval = ep_desc.xhci_interval(speed);
             ep_ctx
                 .set_ep_type(ep_desc.xhci_ep_type())
                 .set_max_packet_size(ep_desc.w_max_packet_size)
                 .set_cerr(3)
-                .set_interval(ep_desc.b_interval)
+                .set_interval(interval)
                 .set_tr_dequeue_pointer(tr_phys)
                 .set_average_trb_length(if ep_desc.is_interrupt() { 8 } else { 1024 });
 
             input_ctx.write_endpoint_context(dci, &ep_ctx);
 
             log::debug!(
-                "xhci: configure EP DCI={} type={} max_pkt={} interval={} ring={:#x}",
+                "xhci: configure EP DCI={} type={} max_pkt={} bInterval={} interval={} ring={:#x}",
                 dci,
                 ep_desc.xhci_ep_type(),
                 ep_desc.w_max_packet_size,
                 ep_desc.b_interval,
+                interval,
                 tr_phys,
             );
 
@@ -744,15 +796,6 @@ impl XhciController {
         input_ctx.set_add_flags(add_flags);
 
         // Update Slot Context with new Context Entries
-        let speed = self.devices[slot_id as usize]
-            .as_ref()
-            .map(|d| d.speed)
-            .unwrap_or(UsbSpeed::Unknown);
-        let port = self.devices[slot_id as usize]
-            .as_ref()
-            .map(|d| d.port)
-            .unwrap_or(0);
-
         let mut slot = SlotContext::new(ctx_size);
         slot.set_route_string(0)
             .set_speed(speed.to_slot_speed())
@@ -898,10 +941,18 @@ impl XhciController {
             return Some(evt);
         }
 
+        // Acknowledge any pending interrupt *before* draining, so an event that
+        // arrives mid-drain can re-set IP and schedule another poll. (Linux
+        // order: clear IP -> drain with EHB preserved -> clear EHB last.)
+        let iman = self.rt.iman(0);
+        if iman & IMAN_IP != 0 {
+            self.rt.set_iman(0, iman | IMAN_IP); // W1C to clear IP
+        }
+
         // Check the event ring for transfer completion events
         while let Some(evt) = self.evt_ring.dequeue() {
-            // Update ERDP
-            self.rt.set_erdp(0, self.evt_ring.dequeue_phys() | (1 << 3));
+            // Advance the HC dequeue pointer, keeping EHB set (mid-drain)
+            self.update_erdp(false);
 
             let evt_type = evt.trb_type();
 
@@ -960,11 +1011,9 @@ impl XhciController {
             }
         }
 
-        // Clear any pending interrupt
-        let iman = self.rt.iman(0);
-        if iman & IMAN_IP != 0 {
-            self.rt.set_iman(0, iman | IMAN_IP); // W1C to clear IP
-        }
+        // Ring drained: clear EHB with the final ERDP write to re-arm the
+        // interrupter (writing bit 3 = 1 clears the RW1C Event Handler Busy).
+        self.update_erdp(true);
 
         // Return buffered event if any were generated
         let kb = self.keyboard.as_mut()?;
@@ -984,8 +1033,8 @@ impl XhciController {
     fn wait_transfer_event(&mut self, _expected_slot: u8) -> Option<Trb> {
         for _ in 0..MAX_EVENT_POLL_RETRIES {
             if let Some(evt) = self.evt_ring.dequeue() {
-                // Update ERDP
-                self.rt.set_erdp(0, self.evt_ring.dequeue_phys() | (1 << 3));
+                // Advance the HC dequeue pointer, keeping EHB set (mid-drain)
+                self.update_erdp(false);
 
                 let evt_type = evt.trb_type();
 
