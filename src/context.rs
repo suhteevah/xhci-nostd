@@ -306,10 +306,17 @@ impl EndpointContext {
         self
     }
 
-    /// Set max packet size (bits 31:16 of DW1)
+    /// Set max packet size (bits 31:16 of DW1).
+    ///
+    /// Per xHCI spec 6.4.2 this field is taken from bits 10:0 of the USB
+    /// endpoint descriptor `wMaxPacketSize`. Bits 12:11 of `wMaxPacketSize`
+    /// (additional transactions per microframe, High-Speed isochronous
+    /// high-bandwidth) belong in the Max Burst Size field, not here, so they
+    /// are masked off; leaving them in would corrupt the Max Packet Size the
+    /// controller reads back.
     pub fn set_max_packet_size(&mut self, size: u16) -> &mut Self {
         let dw1 = (self.raw.dw(1) & !EP_CTX_DW1_MAX_PACKET_SIZE_MASK)
-            | (((size as u32) << EP_CTX_DW1_MAX_PACKET_SIZE_SHIFT)
+            | ((((size as u32) & 0x7FF) << EP_CTX_DW1_MAX_PACKET_SIZE_SHIFT)
                 & EP_CTX_DW1_MAX_PACKET_SIZE_MASK);
         self.raw.set_dw(1, dw1);
         self
@@ -635,5 +642,60 @@ impl Dcbaa {
         let ptr = (dc.va as *const u32).add(offset / 4);
         let raw = RawContext::read_from(ptr, ctx_size);
         Some(EndpointContext { raw })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_packet_size_takes_only_low_11_bits() {
+        let mut ctx = EndpointContext::new(64);
+        ctx.set_max_packet_size(0x040); // 64 bytes, fits in bits 10:0
+        assert_eq!(ctx.raw.dw(1) & EP_CTX_DW1_MAX_PACKET_SIZE_MASK, 0x040 << 16);
+    }
+
+    #[test]
+    fn max_packet_size_masks_off_high_bandwidth_bits() {
+        // wMaxPacketSize bits 12:11 (additional transactions per microframe,
+        // HS isochronous high-bandwidth) belong in Max Burst Size, not here.
+        let mut ctx = EndpointContext::new(64);
+
+        ctx.set_max_packet_size(0x800); // only bit 11 set -> field must be 0
+        assert_eq!(ctx.raw.dw(1) & EP_CTX_DW1_MAX_PACKET_SIZE_MASK, 0);
+
+        ctx.set_max_packet_size(0xC00); // bits 11+10 -> only 0x400 survives
+        assert_eq!(ctx.raw.dw(1) & EP_CTX_DW1_MAX_PACKET_SIZE_MASK, 0x400 << 16);
+
+        ctx.set_max_packet_size(0x7FF); // max legal value, all 11 bits
+        assert_eq!(ctx.raw.dw(1) & EP_CTX_DW1_MAX_PACKET_SIZE_MASK, 0x7FF << 16);
+    }
+
+    #[test]
+    fn max_packet_size_does_not_clobber_neighboring_fields() {
+        let mut ctx = EndpointContext::new(64);
+        ctx.set_max_packet_size(0x7FF);
+        let before = ctx.raw.dw(1);
+        ctx.set_max_packet_size(0x040);
+        let after = ctx.raw.dw(1);
+        assert_eq!(
+            before & !EP_CTX_DW1_MAX_PACKET_SIZE_MASK,
+            after & !EP_CTX_DW1_MAX_PACKET_SIZE_MASK
+        );
+    }
+
+    #[test]
+    fn interval_field_is_full_8_bits() {
+        let mut ctx = EndpointContext::new(64);
+        ctx.set_interval(18); // max FS-isoc exponent
+        assert_eq!(
+            (ctx.raw.dw(0) & EP_CTX_DW0_INTERVAL_MASK) >> EP_CTX_DW0_INTERVAL_SHIFT,
+            18
+        );
     }
 }

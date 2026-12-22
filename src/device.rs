@@ -347,6 +347,56 @@ impl EndpointDescriptor {
             _ => 0,                               // Not valid
         }
     }
+
+    /// Compute the xHCI Endpoint Context `Interval` field (DW0 bits 23:16).
+    ///
+    /// The field encodes the service period as `2^Interval * 125 us` (xHCI
+    /// spec 6.4.2). The USB endpoint descriptor `bInterval` does **not** map
+    /// to it directly — its meaning depends on the device speed and the
+    /// endpoint transfer type — so writing `bInterval` verbatim polls the
+    /// endpoint at the wrong rate (e.g. 2x too slow for a High-Speed
+    /// interrupt endpoint). Conversion per the xHCI spec table:
+    ///
+    /// | Endpoint           | `bInterval` means            | Interval field       |
+    /// |--------------------|------------------------------|----------------------|
+    /// | HS/SS interrupt/isoch | `2^(bInterval-1)` microframes | `bInterval - 1` (0-15) |
+    /// | FS isoch           | `2^(bInterval-1)` ms          | `bInterval + 2` (3-18) |
+    /// | FS/LS interrupt    | `bInterval` ms (1-255)        | `floor(log2) + 3` (3-10) |
+    /// | bulk / control     | max NAK rate                  | `0`                  |
+    ///
+    /// Unknown speeds fall back to `0` (no periodic scheduling) rather than
+    /// guessing.
+    pub fn xhci_interval(&self, speed: UsbSpeed) -> u8 {
+        // transfer_type(): 0 = control, 1 = isochronous, 2 = bulk, 3 = interrupt
+        let tt = self.transfer_type();
+        match (speed, tt) {
+            // HS/SS interrupt & isochronous: bInterval is already a base-2
+            // exponent of the microframe period; the xHCI field is that
+            // exponent. Clamp to [1,16] then subtract 1 -> [0,15].
+            (UsbSpeed::High, 1)
+            | (UsbSpeed::High, 3)
+            | (UsbSpeed::Super, 1)
+            | (UsbSpeed::Super, 3)
+            | (UsbSpeed::SuperPlus, 1)
+            | (UsbSpeed::SuperPlus, 3) => self.b_interval.clamp(1, 16) - 1,
+            // HS/SS bulk & control: max NAK rate, no periodic service.
+            (UsbSpeed::High, _) | (UsbSpeed::Super, _) | (UsbSpeed::SuperPlus, _) => 0,
+            // FS/LS isochronous: period = 2^(bInterval-1) ms = 2^(bInterval+2)
+            // * 125 us, so the exponent is bInterval + 2.
+            (UsbSpeed::Full, 1) | (UsbSpeed::Low, 1) => self.b_interval.saturating_add(2).min(18),
+            // FS/LS interrupt: period = bInterval ms; round down to the
+            // largest power-of-two frame count -> floor(log2(bInterval)) + 3.
+            (UsbSpeed::Full, 3) | (UsbSpeed::Low, 3) => {
+                if self.b_interval == 0 {
+                    3
+                } else {
+                    (7 - self.b_interval.leading_zeros() + 3).clamp(3, 10) as u8
+                }
+            }
+            // FS/LS bulk & control, and unknown speeds: no periodic service.
+            _ => 0,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -645,5 +695,84 @@ impl UsbDevice {
     /// Check if this device is (or could be) a keyboard.
     pub fn is_keyboard(&self) -> bool {
         self.keyboard_interface.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(addr: u8, attr: u8, max_pkt: u16, interval: u8) -> EndpointDescriptor {
+        EndpointDescriptor {
+            b_length: 7,
+            b_descriptor_type: 0x05,
+            b_endpoint_address: addr,
+            bm_attributes: attr,
+            w_max_packet_size: max_pkt,
+            b_interval: interval,
+        }
+    }
+
+    // bmAttributes transfer types: 0 = control, 1 = isochronous,
+    // 2 = bulk, 3 = interrupt.
+
+    #[test]
+    fn hs_interrupt_interval_is_binterval_minus_one() {
+        // HS interrupt with bInterval=4 polls every 2^(4-1)=8 microframes
+        // (1 ms); the xHCI field is that exponent: 3 (2^3 * 125 us = 1 ms).
+        assert_eq!(ep(0x81, 0x03, 8, 4).xhci_interval(UsbSpeed::High), 3);
+        assert_eq!(ep(0x81, 0x03, 8, 1).xhci_interval(UsbSpeed::High), 0);
+        assert_eq!(ep(0x81, 0x03, 1024, 16).xhci_interval(UsbSpeed::High), 15);
+        // bInterval=0 is undefined; clamp instead of wrapping.
+        assert_eq!(ep(0x81, 0x03, 8, 0).xhci_interval(UsbSpeed::High), 0);
+    }
+
+    #[test]
+    fn hs_isoc_and_super_match_high_speed_rules() {
+        assert_eq!(ep(0x81, 0x01, 1024, 4).xhci_interval(UsbSpeed::High), 3);
+        assert_eq!(ep(0x81, 0x03, 8, 4).xhci_interval(UsbSpeed::Super), 3);
+        assert_eq!(
+            ep(0x81, 0x01, 1024, 16).xhci_interval(UsbSpeed::SuperPlus),
+            15
+        );
+    }
+
+    #[test]
+    fn bulk_and_control_are_not_periodic() {
+        assert_eq!(ep(0x81, 0x02, 512, 0).xhci_interval(UsbSpeed::High), 0);
+        assert_eq!(ep(0x00, 0x00, 64, 0).xhci_interval(UsbSpeed::High), 0);
+        assert_eq!(ep(0x81, 0x02, 1024, 7).xhci_interval(UsbSpeed::Super), 0);
+    }
+
+    #[test]
+    fn fs_isoc_interval_is_binterval_plus_two() {
+        // FS isoc bInterval=1 is every 2^0 ms; field = 1+2 = 3
+        // (2^3 * 125 us = 1 ms).
+        assert_eq!(ep(0x81, 0x01, 1023, 1).xhci_interval(UsbSpeed::Full), 3);
+        assert_eq!(ep(0x81, 0x01, 1023, 4).xhci_interval(UsbSpeed::Full), 6);
+        // Spec table caps the field at 18.
+        assert_eq!(ep(0x81, 0x01, 1023, 16).xhci_interval(UsbSpeed::Full), 18);
+        assert_eq!(ep(0x81, 0x01, 1023, 200).xhci_interval(UsbSpeed::Full), 18);
+    }
+
+    #[test]
+    fn fs_ls_interrupt_interval_is_floor_log2_plus_three() {
+        // FS interrupt with bInterval=N ms rounds down to a power-of-two
+        // frame count: field = floor(log2(N)) + 3.
+        assert_eq!(ep(0x81, 0x03, 8, 1).xhci_interval(UsbSpeed::Full), 3);
+        assert_eq!(ep(0x81, 0x03, 8, 8).xhci_interval(UsbSpeed::Full), 6);
+        assert_eq!(ep(0x81, 0x03, 8, 10).xhci_interval(UsbSpeed::Full), 6);
+        assert_eq!(ep(0x81, 0x03, 8, 255).xhci_interval(UsbSpeed::Full), 10);
+        assert_eq!(ep(0x81, 0x03, 64, 255).xhci_interval(UsbSpeed::Low), 10);
+    }
+
+    #[test]
+    fn unknown_speed_falls_back_to_no_periodic_service() {
+        assert_eq!(ep(0x81, 0x03, 8, 4).xhci_interval(UsbSpeed::Unknown), 0);
+        assert_eq!(ep(0x81, 0x01, 1024, 4).xhci_interval(UsbSpeed::Unknown), 0);
     }
 }
